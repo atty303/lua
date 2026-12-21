@@ -541,6 +541,8 @@ static void open_func (LexState *ls, FuncState *fs, BlockCnt *bl) {
   fs->nactvar = 0;
   fs->firstlocal = ls->dyd->actvar.n;
   fs->bl = NULL;
+  fs->continuelist = NULL;
+  fs->continueblock = NULL;
   f = fs->f;
   f->source = ls->source;
   f->maxstacksize = 2;  /* registers 0/1 are always valid */
@@ -613,14 +615,20 @@ static void statlist (LexState *ls) {
 }
 
 
-static void fieldsel (LexState *ls, expdesc *v) {
-  /* fieldsel -> ['.' | ':'] NAME */
+static void fieldselname (LexState *ls, expdesc *v) {
+  /* fieldsel with the leading '.' (or '?.') already consumed */
   FuncState *fs = ls->fs;
   expdesc key;
   luaK_exp2anyregup(fs, v);
-  luaX_next(ls);  /* skip the dot or colon */
   checkname(ls, &key);
   luaK_indexed(fs, v, &key);
+}
+
+
+static void fieldsel (LexState *ls, expdesc *v) {
+  /* fieldsel -> ['.' | ':'] NAME */
+  luaX_next(ls);  /* skip the dot or colon */
+  fieldselname(ls, v);
 }
 
 
@@ -756,13 +764,13 @@ static void constructor (LexState *ls, expdesc *t) {
 
 
 
-static void parlist (LexState *ls) {
+static void parlist (LexState *ls, int close) {
   /* parlist -> [ param { `,' param } ] */
   FuncState *fs = ls->fs;
   Proto *f = fs->f;
   int nparams = 0;
   f->is_vararg = 0;
-  if (ls->t.token != ')') {  /* is `parlist' not empty? */
+  if (ls->t.token != close) {  /* is `parlist' not empty? */
     do {
       switch (ls->t.token) {
         case TK_NAME: {  /* param -> NAME */
@@ -797,11 +805,40 @@ static void body (LexState *ls, expdesc *e, int ismethod, int line) {
     new_localvarliteral(ls, "self");  /* create 'self' parameter */
     adjustlocalvars(ls, 1);
   }
-  parlist(ls);
+  parlist(ls, ')');
   checknext(ls, ')');
   statlist(ls);
   new_fs.f->lastlinedefined = ls->linenumber;
   check_match(ls, TK_END, TK_FUNCTION, line);
+  codeclosure(ls, e);
+  close_func(ls);
+}
+
+
+static void shortfunc (LexState *ls, expdesc *e, int line) {
+  /* shortfunc -> '|' [parlist] '|' '->' expr */
+  FuncState new_fs;
+  BlockCnt bl;
+  expdesc ret;
+  int first, nret;
+  new_fs.f = addprototype(ls);
+  new_fs.f->linedefined = line;
+  open_func(ls, &new_fs, &bl);
+  luaX_next(ls);  /* skip opening '|' */
+  parlist(ls, '|');
+  checknext(ls, '|');
+  checknext(ls, TK_ARROW);
+  expr(ls, &ret);
+  if (hasmultret(ret.k)) {
+    luaK_setmultret(ls->fs, &ret);
+    first = ls->fs->nactvar;
+    nret = LUA_MULTRET;
+  } else {
+    first = luaK_exp2anyreg(ls->fs, &ret);
+    nret = 1;
+  }
+  luaK_ret(ls->fs, first, nret);
+  new_fs.f->lastlinedefined = ls->linenumber;
   codeclosure(ls, e);
   close_func(ls);
 }
@@ -896,11 +933,60 @@ static void primaryexp (LexState *ls, expdesc *v) {
 }
 
 
+static void selectindex (LexState *ls, expdesc *v) {
+  FuncState *fs = ls->fs;
+  expdesc key;
+  luaK_exp2anyregup(fs, v);
+  yindex(ls, &key);
+  luaK_indexed(fs, v, &key);
+}
+
+
+static void methodcall (LexState *ls, expdesc *v, int line) {
+  FuncState *fs = ls->fs;
+  expdesc key;
+  luaX_next(ls);  /* skip ':' */
+  checkname(ls, &key);
+  luaK_self(fs, v, &key);
+  funcargs(ls, v, line);
+}
+
+
+static void checknav (LexState *ls, expdesc *v, int *navjumps) {
+  /* If `v' is nil, skip the rest of the suffixed expression. */
+  FuncState *fs = ls->fs;
+  expdesc nilv;
+  int nilrk, j;
+  luaK_exp2anyreg(fs, v);
+  init_exp(&nilv, VNIL, 0);
+  nilrk = luaK_exp2RK(fs, &nilv);
+  luaK_codeABC(fs, OP_EQ, 1, v->u.info, nilrk);
+  j = luaK_jump(fs);
+  luaK_concat(fs, navjumps, j);
+}
+
+
+static void finishnav (LexState *ls, expdesc *v, int navjumps) {
+  FuncState *fs = ls->fs;
+  int resreg, around;
+  luaK_exp2nextreg(fs, v);
+  resreg = v->u.info;
+  around = luaK_jump(fs);
+  luaK_patchlist(fs, navjumps, fs->pc);
+  luaK_nil(fs, resreg, 1);
+  luaK_patchtohere(fs, around);
+  init_exp(v, VNONRELOC, resreg);
+}
+
+
 static void suffixedexp (LexState *ls, expdesc *v) {
   /* suffixedexp ->
-       primaryexp { '.' NAME | '[' exp ']' | ':' NAME funcargs | funcargs } */
+       primaryexp { '.' NAME | '[' exp ']' | ':' NAME funcargs |
+                    '?.' NAME | '?.' '[' exp ']' | '?.' ':' NAME funcargs |
+                    funcargs } */
   FuncState *fs = ls->fs;
   int line = ls->linenumber;
+  int navjumps = NO_JUMP;
   primaryexp(ls, v);
   for (;;) {
     switch (ls->t.token) {
@@ -909,18 +995,11 @@ static void suffixedexp (LexState *ls, expdesc *v) {
         break;
       }
       case '[': {  /* `[' exp1 `]' */
-        expdesc key;
-        luaK_exp2anyregup(fs, v);
-        yindex(ls, &key);
-        luaK_indexed(fs, v, &key);
+        selectindex(ls, v);
         break;
       }
       case ':': {  /* `:' NAME funcargs */
-        expdesc key;
-        luaX_next(ls);
-        checkname(ls, &key);
-        luaK_self(fs, v, &key);
-        funcargs(ls, v, line);
+        methodcall(ls, v, line);
         break;
       }
       case '(': case TK_STRING: case '{': {  /* funcargs */
@@ -928,7 +1007,35 @@ static void suffixedexp (LexState *ls, expdesc *v) {
         funcargs(ls, v, line);
         break;
       }
-      default: return;
+      case TK_NAV: {  /* `?.' NAME | `?.' `[' exp `]' | `?.' ':' NAME args */
+        luaX_next(ls);  /* skip `?.' */
+        checknav(ls, v, &navjumps);
+        switch (ls->t.token) {
+          case '[': {
+            selectindex(ls, v);
+            break;
+          }
+          case ':': {
+            methodcall(ls, v, line);
+            break;
+          }
+          case '(': case TK_STRING: case '{': {
+            luaK_exp2nextreg(fs, v);
+            funcargs(ls, v, line);
+            break;
+          }
+          default: {
+            fieldselname(ls, v);
+            break;
+          }
+        }
+        break;
+      }
+      default: {
+        if (navjumps != NO_JUMP)
+          finishnav(ls, v, navjumps);
+        return;
+      }
     }
   }
 }
@@ -973,6 +1080,10 @@ static void simpleexp (LexState *ls, expdesc *v) {
     case TK_FUNCTION: {
       luaX_next(ls);
       body(ls, v, 0, ls->linenumber);
+      return;
+    }
+    case '|': {
+      shortfunc(ls, v, ls->linenumber);
       return;
     }
     default: {
@@ -1191,6 +1302,21 @@ static void gotostat (LexState *ls, int pc) {
 }
 
 
+static void continuestat (LexState *ls) {
+  FuncState *fs = ls->fs;
+  BlockCnt *bl;
+  int j;
+  if (fs->continuelist == NULL)
+    luaX_syntaxerror(ls, "no loop to continue");
+  j = luaK_jump(fs);
+  for (bl = fs->bl; bl != fs->continueblock; bl = bl->previous) {
+    if (bl->previous && bl->upval)
+      luaK_patchclose(fs, j, bl->nactvar);
+  }
+  luaK_concat(fs, fs->continuelist, j);
+}
+
+
 /* check for repeated labels on the same block */
 static void checkrepeated (FuncState *fs, Labellist *ll, TString *label) {
   int i;
@@ -1240,8 +1366,18 @@ static void whilestat (LexState *ls, int line) {
   whileinit = luaK_getlabel(fs);
   condexit = cond(ls);
   enterblock(fs, &bl, 1);
-  checknext(ls, TK_DO);
-  block(ls);
+  {
+    int *prevlist = fs->continuelist;
+    BlockCnt *prevblock = fs->continueblock;
+    int continuejumps = NO_JUMP;
+    fs->continuelist = &continuejumps;
+    fs->continueblock = &bl;
+    checknext(ls, TK_DO);
+    block(ls);
+    luaK_patchlist(fs, continuejumps, whileinit);
+    fs->continuelist = prevlist;
+    fs->continueblock = prevblock;
+  }
   luaK_jumpto(fs, whileinit);
   check_match(ls, TK_END, TK_WHILE, line);
   leaveblock(fs);
@@ -1257,9 +1393,19 @@ static void repeatstat (LexState *ls, int line) {
   BlockCnt bl1, bl2;
   enterblock(fs, &bl1, 1);  /* loop block */
   enterblock(fs, &bl2, 0);  /* scope block */
-  luaX_next(ls);  /* skip REPEAT */
-  statlist(ls);
-  check_match(ls, TK_UNTIL, TK_REPEAT, line);
+  {
+    int *prevlist = fs->continuelist;
+    BlockCnt *prevblock = fs->continueblock;
+    int continuejumps = NO_JUMP;
+    fs->continuelist = &continuejumps;
+    fs->continueblock = &bl2;
+    luaX_next(ls);  /* skip REPEAT */
+    statlist(ls);
+    check_match(ls, TK_UNTIL, TK_REPEAT, line);
+    luaK_patchlist(fs, continuejumps, fs->pc);
+    fs->continuelist = prevlist;
+    fs->continueblock = prevblock;
+  }
   condexit = cond(ls);  /* read condition (inside scope block) */
   if (bl2.upval)  /* upvalues? */
     luaK_patchclose(fs, condexit, bl2.nactvar);
@@ -1285,15 +1431,27 @@ static void forbody (LexState *ls, int base, int line, int nvars, int isnum) {
   BlockCnt bl;
   FuncState *fs = ls->fs;
   int prep, endfor;
+  BlockCnt *loopblock;
+  int *prevlist;
+  BlockCnt *prevblock;
+  int continuejumps = NO_JUMP;
   adjustlocalvars(ls, 3);  /* control variables */
   checknext(ls, TK_DO);
   prep = isnum ? luaK_codeAsBx(fs, OP_FORPREP, base, NO_JUMP) : luaK_jump(fs);
+  loopblock = fs->bl;
   enterblock(fs, &bl, 0);  /* scope for declared variables */
   adjustlocalvars(ls, nvars);
   luaK_reserveregs(fs, nvars);
+  prevlist = fs->continuelist;
+  prevblock = fs->continueblock;
+  fs->continuelist = &continuejumps;
+  fs->continueblock = loopblock;
   block(ls);
   leaveblock(fs);  /* end of scope for declared variables */
+  fs->continuelist = prevlist;
+  fs->continueblock = prevblock;
   luaK_patchtohere(fs, prep);
+  luaK_patchtohere(fs, continuejumps);
   if (isnum)  /* numeric for? */
     endfor = luaK_codeAsBx(fs, OP_FORLOOP, base, NO_JUMP);
   else {  /* generic for */
@@ -1616,6 +1774,33 @@ static void statement (LexState *ls) {
       break;
     }
     default: {  /* stat -> func | assignment */
+      /* LuaJIT soft keywords: `const' starts a declaration only when
+      ** followed by a name or `function'; `continue' is a statement only
+      ** when followed by a block end or semicolon.
+      */
+      if (ls->t.token == TK_NAME) {
+        const char *name = getstr(ls->t.seminfo.ts);
+        if (strcmp(name, "const") == 0) {
+          int next = luaX_lookahead(ls);
+          if (next == TK_NAME || next == TK_FUNCTION) {
+            luaX_next(ls);  /* skip 'const' */
+            if (testnext(ls, TK_FUNCTION))
+              localfunc(ls);
+            else
+              localstat(ls);
+            break;
+          }
+        }
+        else if (strcmp(name, "continue") == 0) {
+          int next = luaX_lookahead(ls);
+          if (next == TK_END || next == TK_ELSE || next == TK_ELSEIF ||
+              next == TK_UNTIL || next == TK_EOS || next == ';') {
+            luaX_next(ls);  /* skip 'continue' */
+            continuestat(ls);
+            break;
+          }
+        }
+      }
       exprstat(ls);
       break;
     }
