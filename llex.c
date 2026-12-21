@@ -38,7 +38,7 @@ static const char *const luaX_tokens [] = {
     "end", "false", "for", "function", "goto", "if",
     "in", "local", "nil", "not", "or", "repeat",
     "return", "then", "true", "until", "while",
-    "..", "...", "==", ">=", "<=", "~=", "::", "<eof>",
+    "..", "...", "==", ">=", "<=", "~=", "::", "?.", "->", "<eof>",
     "<number>", "<name>", "<string>"
 };
 
@@ -410,8 +410,12 @@ static int llex (LexState *ls, SemInfo *seminfo) {
         next(ls);
         break;
       }
-      case '-': {  /* '-' or '--' (comment) */
+      case '-': {  /* '-', '--' (comment), or '->' */
         next(ls);
+        if (ls->current == '>') {
+          next(ls);
+          return TK_ARROW;
+        }
         if (ls->current != '-') return '-';
         /* else is a comment */
         next(ls);
@@ -428,6 +432,14 @@ static int llex (LexState *ls, SemInfo *seminfo) {
         while (!currIsNewline(ls) && ls->current != EOZ)
           next(ls);  /* skip until end of line (or end of file) */
         break;
+      }
+      case '?': {  /* '?.' safe navigation */
+        next(ls);
+        if (ls->current == '.') {
+          next(ls);
+          return TK_NAV;
+        }
+        return '?';
       }
       case '[': {  /* long string or simply '[' */
         int sep = skip_sep(ls);

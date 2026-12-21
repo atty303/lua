@@ -109,6 +109,8 @@ typedef struct FuncState {
   lu_byte nactvar;  /* number of active local variables */
   lu_byte nups;  /* number of upvalues */
   lu_byte freereg;  /* first free register */
+  int *continuelist;  /* pending 'continue' jumps of current loop */
+  struct BlockCnt *continueblock;  /* scope whose locals stay active */
 } FuncState;
 
 
